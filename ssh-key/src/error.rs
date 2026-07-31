@@ -88,6 +88,7 @@ pub enum Error {
         number: u32,
     },
 
+    /// Invalid multiple-precision integer encoding.
     MpintEncoding,
 }
 
@@ -212,13 +213,6 @@ impl From<alloc::string::FromUtf8Error> for Error {
 impl From<sec1::Error> for Error {
     fn from(err: sec1::Error) -> Error {
         Error::Ecdsa(err)
-    }
-}
-
-#[cfg(feature = "rsa")]
-impl From<rsa::errors::Error> for Error {
-    fn from(_: rsa::errors::Error) -> Error {
-        Error::Crypto
     }
 }
 

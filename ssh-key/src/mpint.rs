@@ -197,7 +197,7 @@ impl fmt::UpperHex for Mpint {
     }
 }
 
-#[cfg(any(feature = "dsa", feature = "rsa"))]
+#[cfg(feature = "dsa")]
 impl TryFrom<bigint::BigUint> for Mpint {
     type Error = Error;
 
@@ -206,7 +206,7 @@ impl TryFrom<bigint::BigUint> for Mpint {
     }
 }
 
-#[cfg(any(feature = "dsa", feature = "rsa"))]
+#[cfg(feature = "dsa")]
 impl TryFrom<&bigint::BigUint> for Mpint {
     type Error = Error;
 
@@ -216,7 +216,7 @@ impl TryFrom<&bigint::BigUint> for Mpint {
     }
 }
 
-#[cfg(any(feature = "dsa", feature = "rsa"))]
+#[cfg(feature = "dsa")]
 impl TryFrom<Mpint> for bigint::BigUint {
     type Error = Error;
 
@@ -225,7 +225,7 @@ impl TryFrom<Mpint> for bigint::BigUint {
     }
 }
 
-#[cfg(any(feature = "dsa", feature = "rsa"))]
+#[cfg(feature = "dsa")]
 impl TryFrom<&Mpint> for bigint::BigUint {
     type Error = Error;
 

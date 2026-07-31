@@ -166,10 +166,6 @@ use std::{io::Write, os::unix::fs::OpenOptionsExt};
 /// Error message for infallible conversions (used by `expect`)
 const CONVERSION_ERROR_MSG: &str = "SSH private key conversion error";
 
-/// Default key size to use for RSA keys in bits.
-#[cfg(all(feature = "rand_core", feature = "rsa"))]
-const DEFAULT_RSA_KEY_SIZE: usize = 4096;
-
 /// Maximum supported block size.
 ///
 /// This is the block size used by e.g. AES.
@@ -510,6 +506,10 @@ impl PrivateKey {
     #[cfg(feature = "rand_core")]
     #[allow(unreachable_code, unused_variables)]
     pub fn random(rng: &mut impl CryptoRng, algorithm: Algorithm) -> Result<Self> {
+        if matches!(&algorithm, Algorithm::Rsa { .. }) {
+            return Err(Error::AlgorithmUnknown);
+        }
+
         let checkint = rng.next_u32();
         let key_data = match algorithm {
             #[cfg(feature = "dsa")]
@@ -518,10 +518,6 @@ impl PrivateKey {
             Algorithm::Ecdsa { curve } => KeypairData::from(EcdsaKeypair::random(rng, curve)?),
             #[cfg(feature = "ed25519")]
             Algorithm::Ed25519 => KeypairData::from(Ed25519Keypair::random(rng)),
-            #[cfg(feature = "rsa")]
-            Algorithm::Rsa { .. } => {
-                KeypairData::from(RsaKeypair::random(rng, DEFAULT_RSA_KEY_SIZE)?)
-            }
             _ => return Err(Error::AlgorithmUnknown),
         };
         let public_key = public::KeyData::try_from(&key_data)?;
@@ -935,5 +931,41 @@ impl str::FromStr for PrivateKey {
 
     fn from_str(s: &str) -> Result<Self> {
         Self::from_openssh(s)
+    }
+}
+
+#[cfg(all(test, feature = "rand_core", feature = "rsa"))]
+mod tests {
+    use super::PrivateKey;
+    use crate::{Algorithm, Error};
+    use core::{convert::Infallible, result::Result as CoreResult};
+    use rand_core::{TryCryptoRng, TryRng};
+
+    struct PanicRng;
+
+    impl TryRng for PanicRng {
+        type Error = Infallible;
+
+        fn try_next_u32(&mut self) -> CoreResult<u32, Self::Error> {
+            panic!("unsupported RSA generation must not read from the RNG")
+        }
+
+        fn try_next_u64(&mut self) -> CoreResult<u64, Self::Error> {
+            panic!("unsupported RSA generation must not read from the RNG")
+        }
+
+        fn try_fill_bytes(&mut self, _dst: &mut [u8]) -> CoreResult<(), Self::Error> {
+            panic!("unsupported RSA generation must not read from the RNG")
+        }
+    }
+
+    impl TryCryptoRng for PanicRng {}
+
+    #[test]
+    fn rsa_random_generation_is_unknown() {
+        assert!(matches!(
+            PrivateKey::random(&mut PanicRng, Algorithm::Rsa { hash: None }),
+            Err(Error::AlgorithmUnknown)
+        ));
     }
 }

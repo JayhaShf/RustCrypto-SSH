@@ -31,14 +31,11 @@ use core::iter;
 #[cfg(feature = "rsa")]
 use crate::{private::RsaKeypair, public::RsaPublicKey, HashAlg};
 
-#[cfg(any(feature = "rsa-sha1", feature = "dsa"))]
+#[cfg(feature = "dsa")]
 use sha1::Sha1;
 
-#[cfg(any(feature = "ed25519", feature = "rsa", feature = "p256"))]
+#[cfg(any(feature = "ed25519", feature = "p256"))]
 use sha2::Sha256;
-
-#[cfg(any(feature = "rsa"))]
-use sha2::Sha512;
 
 const DSA_SIGNATURE_SIZE: usize = 40;
 const ED25519_SIGNATURE_SIZE: usize = 64;
@@ -336,7 +333,7 @@ impl Signer<Signature> for DsaKeypair {
         let mut data = Vec::new();
 
         for component in [signature.r(), signature.s()] {
-            let mut bytes = component.to_be_bytes();
+            let bytes = component.to_be_bytes();
             let pad_len = (DSA_SIGNATURE_SIZE / 2).saturating_sub(bytes.len());
             data.extend(iter::repeat(0).take(pad_len));
             data.extend(&bytes);
@@ -667,34 +664,30 @@ impl Verifier<Signature> for EcdsaPublicKey {
     }
 }
 
-/// Maps between versions of signature crate
-fn remap_sig_result<T>(r: signature::Result<T>) -> signature::Result<T> {
-    r.map_err(|_| signature::Error::new())
-}
-
 #[cfg(feature = "rsa")]
 impl Signer<Signature> for (&RsaKeypair, Option<HashAlg>) {
     fn try_sign(&self, message: &[u8]) -> signature::Result<Signature> {
-        use rsa::signature::SignatureEncoding;
-        let data = match self.1 {
-            Some(HashAlg::Sha512) => remap_sig_result(
-                rsa::pkcs1v15::SigningKey::<Sha512>::try_from(self.0)?.try_sign(message),
-            ),
-            Some(HashAlg::Sha256) => remap_sig_result(
-                rsa::pkcs1v15::SigningKey::<Sha256>::try_from(self.0)?.try_sign(message),
-            ),
-            #[cfg(feature = "rsa-sha1")]
-            None => remap_sig_result(
-                rsa::pkcs1v15::SigningKey::<Sha1>::try_from(self.0)?.try_sign(message),
-            ),
-            #[cfg(not(feature = "rsa-sha1"))]
+        let encoding: &'static dyn ring::signature::RsaEncoding = match self.1 {
+            Some(HashAlg::Sha512) => &ring::signature::RSA_PKCS1_SHA512,
+            Some(HashAlg::Sha256) => &ring::signature::RSA_PKCS1_SHA256,
             None => return Err(Algorithm::Rsa { hash: None }.unsupported_error().into()),
-        }
-        .map_err(|_| signature::Error::new())?;
+        };
+
+        let keypair = ring::signature::RsaKeyPair::try_from(self.0)?;
+        let mut data = Vec::with_capacity(keypair.public().modulus_len());
+        data.resize(keypair.public().modulus_len(), 0);
+        keypair
+            .sign(
+                encoding,
+                &ring::rand::SystemRandom::new(),
+                message,
+                &mut data,
+            )
+            .map_err(|_| signature::Error::new())?;
 
         Ok(Signature {
             algorithm: Algorithm::Rsa { hash: self.1 },
-            data: data.to_vec(),
+            data,
         })
     }
 }
@@ -709,35 +702,33 @@ impl Signer<Signature> for RsaKeypair {
 #[cfg(feature = "rsa")]
 impl Verifier<Signature> for RsaPublicKey {
     fn verify(&self, message: &[u8], signature: &Signature) -> signature::Result<()> {
-        use signature::Verifier;
-        match signature.algorithm {
-            Algorithm::Rsa { hash } => {
-                let signature =
-                    remap_sig_result(rsa::pkcs1v15::Signature::try_from(signature.data.as_ref()))?;
-
-                match hash {
-                    #[cfg(not(feature = "rsa-sha1"))]
-                    None => Err(Algorithm::Rsa { hash: None }.unsupported_error().into()),
-                    #[cfg(feature = "rsa-sha1")]
-                    None => remap_sig_result(
-                        rsa::pkcs1v15::VerifyingKey::<sha1::Sha1>::try_from(self)?
-                            .verify(message, &signature),
-                    )
-                    .map_err(|_| signature::Error::new()),
-                    Some(HashAlg::Sha256) => remap_sig_result(
-                        rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::try_from(self)?
-                            .verify(message, &signature),
-                    )
-                    .map_err(|_| signature::Error::new()),
-                    Some(HashAlg::Sha512) => remap_sig_result(
-                        rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha512>::try_from(self)?
-                            .verify(message, &signature),
-                    )
-                    .map_err(|_| signature::Error::new()),
-                }
+        let verification_algorithm = match signature.algorithm {
+            Algorithm::Rsa { hash: None } => {
+                return Err(Algorithm::Rsa { hash: None }.unsupported_error().into());
             }
-            _ => Err(signature.algorithm().unsupported_error().into()),
-        }
+            Algorithm::Rsa {
+                hash: Some(HashAlg::Sha256),
+            } => &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+            Algorithm::Rsa {
+                hash: Some(HashAlg::Sha512),
+            } => &ring::signature::RSA_PKCS1_2048_8192_SHA512,
+            _ => return Err(signature.algorithm().unsupported_error().into()),
+        };
+
+        let public_key = ring::signature::RsaPublicKeyComponents {
+            n: self
+                .n
+                .as_positive_bytes()
+                .ok_or_else(signature::Error::new)?,
+            e: self
+                .e
+                .as_positive_bytes()
+                .ok_or_else(signature::Error::new)?,
+        };
+
+        public_key
+            .verify(verification_algorithm, message, &signature.data)
+            .map_err(|_| signature::Error::new())
     }
 }
 
@@ -750,10 +741,13 @@ mod tests {
     use hex_literal::hex;
 
     #[cfg(feature = "ed25519")]
-    use {
-        super::Ed25519Keypair,
-        signature::{Signer, Verifier},
-    };
+    use super::Ed25519Keypair;
+
+    #[cfg(any(feature = "ed25519", feature = "rsa"))]
+    use signature::{Signer, Verifier};
+
+    #[cfg(feature = "rsa")]
+    use crate::PrivateKey;
 
     #[cfg(feature = "p256")]
     use super::{zero_pad_field_bytes, Mpint};
@@ -958,6 +952,52 @@ mod tests {
         let keypair = Ed25519Keypair::from_seed(&[42; 32]);
         let signature = keypair.sign(EXAMPLE_MSG);
         assert!(keypair.public.verify(EXAMPLE_MSG, &signature).is_ok());
+    }
+
+    #[cfg(feature = "rsa")]
+    #[test]
+    fn sign_and_verify_rsa_sha2() {
+        const MESSAGE: &[u8] = b"RSA SHA-2 compatibility test";
+
+        for private_key in [
+            include_str!("../tests/examples/id_rsa_3072"),
+            include_str!("../tests/examples/id_rsa_4096"),
+        ] {
+            let private_key = PrivateKey::from_openssh(private_key).unwrap();
+            let keypair = private_key.key_data().rsa().unwrap();
+
+            for hash in [HashAlg::Sha256, HashAlg::Sha512] {
+                let signature = (keypair, Some(hash)).try_sign(MESSAGE).unwrap();
+                assert_eq!(signature.algorithm(), Algorithm::Rsa { hash: Some(hash) });
+                keypair.public.verify(MESSAGE, &signature).unwrap();
+
+                let mut tampered_message = MESSAGE.to_vec();
+                tampered_message[0] ^= 1;
+                assert!(keypair
+                    .public
+                    .verify(&tampered_message, &signature)
+                    .is_err());
+            }
+        }
+    }
+
+    #[cfg(feature = "rsa")]
+    #[test]
+    fn rsa_sha1_signing_is_rejected_without_legacy_feature() {
+        const RSA_PRIVATE_KEY: &str = include_str!("../tests/examples/id_rsa_3072");
+        const MESSAGE: &[u8] = b"legacy SHA-1";
+
+        let private_key = PrivateKey::from_openssh(RSA_PRIVATE_KEY).unwrap();
+        let keypair = private_key.key_data().rsa().unwrap();
+
+        assert!((keypair, None).try_sign(MESSAGE).is_err());
+
+        let sha2_signature = (keypair, Some(HashAlg::Sha256)).try_sign(MESSAGE).unwrap();
+        let ssh_rsa_signature = Signature {
+            algorithm: Algorithm::Rsa { hash: None },
+            data: sha2_signature.data,
+        };
+        assert!(keypair.public.verify(MESSAGE, &ssh_rsa_signature).is_err());
     }
 
     #[test]

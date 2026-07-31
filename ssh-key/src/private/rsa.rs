@@ -1,16 +1,17 @@
 //! Rivest–Shamir–Adleman (RSA) private keys.
 
 use crate::{public::RsaPublicKey, Error, Mpint, Result};
-use core::fmt;
+use core::{fmt, mem::size_of};
 use encoding::{CheckedSum, Decode, Encode, Reader, Writer};
 use subtle::{Choice, ConstantTimeEq};
 use zeroize::Zeroize;
 
 #[cfg(feature = "rsa")]
 use {
-    rand_core::CryptoRng,
-    rsa::sha2::digest::const_oid::AssociatedOid,
-    rsa::{pkcs1v15, traits::PrivateKeyParts},
+    alloc::{vec, vec::Vec},
+    crypto_bigint::{NonZero, Word, U4096},
+    ring::rsa::{KeyPairComponents, PublicKeyComponents},
+    zeroize::Zeroizing,
 };
 
 /// RSA private key.
@@ -97,22 +98,6 @@ pub struct RsaKeypair {
     pub private: RsaPrivateKey,
 }
 
-impl RsaKeypair {
-    /// Minimum allowed RSA key size.
-    #[cfg(all(feature = "rsa", not(feature = "hazmat-allow-insecure-rsa-keys")))]
-    pub(crate) const MIN_KEY_SIZE: usize = 2048;
-
-    /// Generate a random RSA keypair of the given size.
-    #[cfg(feature = "rsa")]
-    pub fn random(rng: &mut impl CryptoRng, bit_size: usize) -> Result<Self> {
-        #[cfg(not(feature = "hazmat-allow-insecure-rsa-keys"))]
-        if bit_size < Self::MIN_KEY_SIZE {
-            return Err(Error::Crypto);
-        }
-        rsa::RsaPrivateKey::new(rng, bit_size)?.try_into()
-    }
-}
-
 impl ConstantTimeEq for RsaKeypair {
     fn ct_eq(&self, other: &Self) -> Choice {
         Choice::from((self.public == other.public) as u8) & self.private.ct_eq(&other.private)
@@ -177,88 +162,102 @@ impl fmt::Debug for RsaKeypair {
 }
 
 #[cfg(feature = "rsa")]
-impl TryFrom<RsaKeypair> for rsa::RsaPrivateKey {
+impl TryFrom<&RsaKeypair> for ring::signature::RsaKeyPair {
     type Error = Error;
 
-    fn try_from(key: RsaKeypair) -> Result<rsa::RsaPrivateKey> {
-        rsa::RsaPrivateKey::try_from(&key)
-    }
-}
+    fn try_from(key: &RsaKeypair) -> Result<Self> {
+        let d = rsa_private_uint(&key.private.d)?;
+        let p = rsa_private_uint(&key.private.p)?;
+        let q = rsa_private_uint(&key.private.q)?;
 
-#[cfg(feature = "rsa")]
-impl TryFrom<&RsaKeypair> for rsa::RsaPrivateKey {
-    type Error = Error;
+        let p_minus_one = Zeroizing::new(
+            NonZero::new(p.wrapping_sub(&U4096::ONE))
+                .into_option()
+                .ok_or(Error::Crypto)?,
+        );
+        let q_minus_one = Zeroizing::new(
+            NonZero::new(q.wrapping_sub(&U4096::ONE))
+                .into_option()
+                .ok_or(Error::Crypto)?,
+        );
+        let d_p = Zeroizing::new(d.rem(&p_minus_one));
+        let d_q = Zeroizing::new(d.rem(&q_minus_one));
+        let d_p_bytes = rsa_private_uint_to_bytes(&d_p);
+        let d_q_bytes = rsa_private_uint_to_bytes(&d_q);
 
-    fn try_from(key: &RsaKeypair) -> Result<rsa::RsaPrivateKey> {
-        use rsa::BoxedUint;
-
-        let ret: rsa::RsaPrivateKey = rsa::RsaPrivateKey::from_components(
-            BoxedUint::try_from(&key.public.n)?,
-            BoxedUint::try_from(&key.public.e)?,
-            BoxedUint::try_from(&key.private.d)?,
-            vec![
-                BoxedUint::try_from(&key.private.p)?,
-                BoxedUint::try_from(&key.private.q)?,
-            ],
-        )?;
-
-        #[cfg(not(feature = "hazmat-allow-insecure-rsa-keys"))]
-        {
-            use rsa::traits::PublicKeyParts;
-
-            if ret.size().saturating_mul(8) < RsaKeypair::MIN_KEY_SIZE {
-                return Err(Error::Crypto);
-            }
-        }
-
-        Ok(ret)
-    }
-}
-
-#[cfg(feature = "rsa")]
-impl TryFrom<rsa::RsaPrivateKey> for RsaKeypair {
-    type Error = Error;
-
-    fn try_from(key: rsa::RsaPrivateKey) -> Result<RsaKeypair> {
-        RsaKeypair::try_from(&key)
-    }
-}
-
-#[cfg(feature = "rsa")]
-impl TryFrom<&rsa::RsaPrivateKey> for RsaKeypair {
-    type Error = Error;
-
-    fn try_from(key: &rsa::RsaPrivateKey) -> Result<RsaKeypair> {
-        // Multi-prime keys are not supported
-        if key.primes().len() > 2 {
-            return Err(Error::Crypto);
-        }
-
-        let public = RsaPublicKey::try_from(key.to_public_key())?;
-
-        let p = &key.primes()[0];
-        let q = &key.primes()[1];
-        let iqmp = key.crt_coefficient().ok_or(Error::Crypto)?;
-
-        let private = RsaPrivateKey {
-            d: key.d().try_into()?,
-            iqmp: iqmp.try_into()?,
-            p: p.try_into()?,
-            q: q.try_into()?,
+        let components = KeyPairComponents {
+            public_key: PublicKeyComponents {
+                n: positive_bytes(&key.public.n)?,
+                e: positive_bytes(&key.public.e)?,
+            },
+            d: positive_bytes(&key.private.d)?,
+            p: positive_bytes(&key.private.p)?,
+            q: positive_bytes(&key.private.q)?,
+            dP: d_p_bytes.as_slice(),
+            dQ: d_q_bytes.as_slice(),
+            qInv: positive_bytes(&key.private.iqmp)?,
         };
 
-        Ok(RsaKeypair { public, private })
+        ring::signature::RsaKeyPair::from_components(&components).map_err(|_| Error::Crypto)
     }
 }
 
 #[cfg(feature = "rsa")]
-impl<D> TryFrom<&RsaKeypair> for pkcs1v15::SigningKey<D>
-where
-    D: signature::digest::Digest + AssociatedOid,
-{
-    type Error = Error;
+fn positive_bytes(mpint: &Mpint) -> Result<&[u8]> {
+    mpint.as_positive_bytes().ok_or(Error::Crypto)
+}
 
-    fn try_from(keypair: &RsaKeypair) -> Result<pkcs1v15::SigningKey<D>> {
-        Ok(pkcs1v15::SigningKey::new(keypair.try_into()?))
+#[cfg(feature = "rsa")]
+fn rsa_private_uint(mpint: &Mpint) -> Result<Zeroizing<U4096>> {
+    let bytes = positive_bytes(mpint)?;
+    if bytes.len() > U4096::BYTES {
+        return Err(Error::Crypto);
+    }
+
+    let mut padded = Zeroizing::new(vec![0u8; U4096::BYTES]);
+    let offset = padded.len() - bytes.len();
+    padded[offset..].copy_from_slice(bytes);
+    Ok(Zeroizing::new(U4096::from_be_slice(&padded)))
+}
+
+#[cfg(feature = "rsa")]
+fn rsa_private_uint_to_bytes(uint: &U4096) -> Zeroizing<Vec<u8>> {
+    let mut bytes = Zeroizing::new(vec![0u8; U4096::BYTES]);
+    let word_size = size_of::<Word>();
+
+    for (word, chunk) in uint
+        .as_words()
+        .iter()
+        .rev()
+        .zip(bytes.chunks_exact_mut(word_size))
+    {
+        let word_bytes = Zeroizing::new(word.to_be_bytes());
+        chunk.copy_from_slice(&word_bytes[..]);
+    }
+
+    let offset = bytes
+        .iter()
+        .position(|byte| *byte != 0)
+        .unwrap_or(bytes.len());
+    let mut encoded = Zeroizing::new(Vec::with_capacity(bytes.len() - offset));
+    encoded.extend_from_slice(&bytes[offset..]);
+    encoded
+}
+
+#[cfg(all(test, feature = "rsa"))]
+mod tests {
+    use super::{rsa_private_uint, rsa_private_uint_to_bytes};
+    use crate::Mpint;
+    use crypto_bigint::U4096;
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn rsa_private_uint_accepts_4096_bits() {
+        let bytes = Zeroizing::new([0xA5; U4096::BYTES]);
+        let mpint = Mpint::from_positive_bytes(&bytes[..]).unwrap();
+        let uint = rsa_private_uint(&mpint).unwrap();
+        let encoded = rsa_private_uint_to_bytes(&uint);
+
+        assert_eq!(encoded.as_slice(), bytes.as_slice());
     }
 }
